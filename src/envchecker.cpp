@@ -332,12 +332,11 @@ void EnvChecker::check()
 
     // 4) 综合结论
     m_report.append("");
-    if (ippUsbOk && avahiOk && cupsOk && !m_supportedDevices.isEmpty()) {
+    if (ippUsbOk && avahiOk && cupsOk) {
         m_overall = Status::Ok;
-        m_summary = tr("环境就绪：已支持 IPP-USB 免驱");
-    } else if (ippUsbOk && avahiOk && cupsOk) {
-        m_overall = Status::Ok;
-        m_summary = tr("环境就绪：已支持 IPP-USB 免驱");
+        m_summary = m_supportedDevices.isEmpty()
+                        ? tr("环境就绪：已支持 IPP-USB 免驱（未检测到设备）")
+                        : tr("环境就绪：已支持 IPP-USB 免驱");
     } else if (ippUsbBin || !m_supportedDevices.isEmpty()) {
         m_overall = Status::Warn;
         m_summary = tr("检测到外设但底层服务未完全就绪，请先修复依赖服务");

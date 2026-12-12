@@ -160,8 +160,6 @@ void PrintPropertiesDialog::loadBasicInfo()
 
     m_driver = PrintManager::ppdManufacturer(m_queue);
     if (m_driver.isEmpty())
-        m_driver = PrintManager::ppdModel(m_queue);
-    if (m_driver.isEmpty())
         m_driver = PrintManager::ppdDriverPath(m_queue);
 }
 
@@ -333,12 +331,14 @@ QWidget *PrintPropertiesDialog::buildBasicPage()
 
     auto makeField = [](const QString &text) -> DLabel * {
         auto *l = new DLabel(text.isEmpty() ? "—" : text);
+        // 颜色交给 ThemeHelper 按主题下发（见 themehelper.cpp 的 propField），
+        // 此前内联写死 #374151，在深色主题下与背景几乎同色、完全读不出来。
+        l->setObjectName("propField");
         l->setWordWrap(true);
         l->setTextFormat(Qt::PlainText);
         l->setTextInteractionFlags(Qt::TextSelectableByMouse);
         l->setMinimumHeight(36);
         l->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        l->setStyleSheet("color: #374151; font-size: 13px; padding: 4px 0;");
         return l;
     };
 
@@ -364,7 +364,7 @@ QWidget *PrintPropertiesDialog::buildOptionPage(const QString &title, const QLis
     lay->setSpacing(16);
 
     auto *header = new DLabel(title);
-    header->setStyleSheet("color: #111827; font-size: 15px; font-weight: 600;");
+    header->setObjectName("propGroupTitle");
     lay->addRow(header);
 
     for (int idx : optionIndexes) {
@@ -379,7 +379,7 @@ QWidget *PrintPropertiesDialog::buildOptionPage(const QString &title, const QLis
         item.combo = combo;
 
         auto *label = new DLabel(optionLabel(item.name));
-        label->setStyleSheet("color: #4b5563; font-size: 13px;");
+        label->setObjectName("propOptionLabel");
         label->setMinimumWidth(110);
         lay->addRow(label, combo);
     }

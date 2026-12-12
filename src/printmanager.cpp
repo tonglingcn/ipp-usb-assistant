@@ -8,6 +8,7 @@
 #include <QTextStream>
 #include <QFile>
 #include <QFileInfo>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QTemporaryFile>
 #include <QFutureWatcher>
@@ -39,16 +40,49 @@ QString PrinterEntry::detectProtocol(const QString &uri)
 
 bool PrinterEntry::sameUri(const QString &a, const QString &b)
 {
-    auto stripProto = [](QString s) {
-        if (s.startsWith("ipps://")) s = s.mid(7);
-        else if (s.startsWith("ipp://")) s = s.mid(6);
-        else if (s.startsWith("dnssd://")) s = s.mid(8);
-        // 去掉尾部端口与可能的端口差异，保留 host+path+query
+    // 判断"是不是同一台设备"，而不是"字符串是否相同"：
+    //   · 忽略协议头：ipp / ipps / dnssd 只是同一台设备的不同访问方式；
+    //   · 忽略 query 与 fragment，以及尾部斜杠差异；
+    //   · 默认 IPP 端口归一：443（ipps 默认）与 631（ipp 默认）视为同一端口。
+    //     addPrinter() 会把 ipps://host:443 改写成 ipp://host:631 再建队列，
+    //     不归一的话这台设备会永远留在"待添加"里、成功提示也匹配不到队列。
+    //   · 其余端口必须保留：ipp-usb 给每台设备分配不同的 localhost 端口
+    //     （60000 / 60001 …），去掉端口会把多台 ipp-usb 设备合并成一台。
+    auto normalize = [](QString s) {
+        s = s.trimmed();
+        static const QStringList schemes = {
+            QStringLiteral("ipps://"), QStringLiteral("ipp://"), QStringLiteral("dnssd://")
+        };
+        for (const QString &p : schemes) {
+            if (s.startsWith(p, Qt::CaseInsensitive)) {
+                s = s.mid(p.size());
+                break;
+            }
+        }
         QString base = s.section('?', 0, 0);
-        base = base.section('#', 0, 0);
-        return base.toLower();
+        base = base.section('#', 0, 0).toLower();
+        while (base.endsWith(QLatin1Char('/')))
+            base.chop(1);
+
+        const int slash = base.indexOf(QLatin1Char('/'));
+        QString authority = slash < 0 ? base : base.left(slash);
+        const QString path = slash < 0 ? QString() : base.mid(slash);
+        const int colon = authority.lastIndexOf(QLatin1Char(':'));
+        if (colon > 0) {
+            const QString port = authority.mid(colon + 1);
+            bool allDigits = !port.isEmpty();
+            for (const QChar &c : port) {
+                if (!c.isDigit()) {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits && (port == QLatin1String("443") || port == QLatin1String("631")))
+                authority = authority.left(colon);
+        }
+        return authority + path;
     };
-    return stripProto(a) == stripProto(b);
+    return normalize(a) == normalize(b);
 }
 
 bool PrinterEntry::isIppUri(const QString &uri)
@@ -89,16 +123,14 @@ static bool looksLikeProtocolStub(const QString &uri)
     // lpinfo -v 会输出两类占位：
     //   1) 纯协议名："network ipp" / "network socket" / "network lpd" 等，无冒号。
     //   2) 无实际设备的后端："cups-brf:/" / "serial:" / "usb:" / "parallel:" / "socket:" 等。
-    // 本应用只面向 IPP-USB / IPP Everywhere 免驱设备，因此只保留带 "://" 真实地址的 URI。
+    // 本应用只面向 IPP-USB / IPP Everywhere 免驱设备，调用点紧随其后还会用
+    // PrinterEntry::isIppUri() 再筛一遍，因此这里只放行三种真正可用的 scheme，
+    // 其余（socket / lpd / smb / usb / file / http …）一律当占位丢弃。
     const QString s = uri.trimmed();
     if (s.isEmpty() || !s.contains("://"))
         return true;
 
-    // scheme 仍做白名单校验，防止 cups-brf:/file:// 等异常后端混入
-    static const char *ACCEPTED[] = {
-        "ipp", "ipps", "http", "https", "socket", "lpd", "smb",
-        "dnssd", "usb", "file"
-    };
+    static const char *ACCEPTED[] = { "ipp", "ipps", "dnssd" };
     const QString scheme = s.section(':', 0, 0).trimmed().toLower();
     for (const char *a : ACCEPTED) {
         if (scheme == QLatin1String(a))
@@ -402,7 +434,6 @@ void PrintManager::discover()
     }
 
     m_discoveryRunning = true;
-    m_model.setStringList({tr("正在发现打印机…")});
 
     // 两段式发现（对齐系统打印管理器的秒级体验）：
     //   阶段 1（1~3 秒）：CUPS 队列 + lpinfo -v，立即出列表
@@ -442,7 +473,7 @@ void PrintManager::discover()
             drv.start("driverless", QStringList());
             if (drv.waitForFinished(15000)) {
                 const QString out = QString::fromLocal8Bit(drv.readAllStandardOutput());
-                for (const QString line : out.split('\n', kSkipEmptyParts)) {
+                for (const QString &line : out.split('\n', kSkipEmptyParts)) {
                     const QString s = line.trimmed();
                     if (!s.startsWith("ipp://") && !s.startsWith("ipps://")
                         && !s.startsWith("dnssd://"))
@@ -488,7 +519,7 @@ void PrintManager::discover()
         lpinfoV.start("lpinfo", {"-v"});
         if (lpinfoV.waitForFinished(10000)) {
             const QString out = QString::fromLocal8Bit(lpinfoV.readAllStandardOutput());
-            for (const QString line : out.split('\n', kSkipEmptyParts)) {
+            for (const QString &line : out.split('\n', kSkipEmptyParts)) {
                 QString s = line.trimmed();
                 // 形如 "network socket://192.168.1.10:9100" 或 "direct usb://..."
                 const int sp = s.indexOf(' ');
@@ -529,10 +560,6 @@ void PrintManager::publishDiscovery(const QList<PrinterEntry> &discovered,
 
     m_printers = queues;
     m_printers.append(pending);
-    QStringList display;
-    for (const auto &p : std::as_const(m_printers))
-        display.append(p.title + "  |  " + p.subtitle);
-    m_model.setStringList(display);
     emit discoveryFinished();
 }
 
@@ -540,67 +567,64 @@ QList<PrinterEntry> PrintManager::readCupsQueues()
 {
     QList<PrinterEntry> queues;
     cups_dest_t *dests = nullptr;
-    int numDests = cupsGetDests(&dests);
-    const QString defaultQueue = QString::fromLocal8Bit(cupsGetDefault());
+    const int numDests = cupsGetDests(&dests);
     for (int i = 0; i < numDests; ++i) {
         PrinterEntry e;
         e.name = QString::fromLocal8Bit(dests[i].name);
-        // 取 device-uri（option "device-uri"）
-        QString devUri;
+        e.isQueue = true;
+        // 默认队列直接用 CUPS 客户端算好的 is_default：它同时反映服务端
+        // DefaultPrinter 与用户级 ~/.cups/lpoptions 里的 "Default <name>" 行，
+        // 与 lpstat -d、各应用打印对话框看到的一致。
+        // 不要自行解析 lpoptions 文件——其中的 "Dest <name>" 行只是各队列的选项，
+        // 按行首匹配会把第一条 Dest 当成默认队列（曾导致点完"设为默认"标记不变）。
+        e.isDefault = dests[i].is_default;
+
+        QString devUri, info, makeModel, accepting, state;
         for (int j = 0; j < dests[i].num_options; ++j) {
-            if (qstrcmp(dests[i].options[j].name, "device-uri") == 0) {
-                devUri = QString::fromLocal8Bit(dests[i].options[j].value);
-                break;
-            }
+            const char *key = dests[i].options[j].name;
+            const QString value = QString::fromLocal8Bit(dests[i].options[j].value);
+            if (qstrcmp(key, "device-uri") == 0)
+                devUri = value;
+            else if (qstrcmp(key, "printer-info") == 0)
+                info = value;
+            else if (qstrcmp(key, "printer-make-and-model") == 0)
+                makeModel = value;
+            else if (qstrcmp(key, "printer-is-accepting-jobs") == 0)
+                accepting = value;
+            else if (qstrcmp(key, "printer-state") == 0)
+                state = value;
         }
+
         e.uri = devUri;
         e.protocols = QStringList{ PrinterEntry::detectProtocol(devUri) };
-        e.isQueue = true;
-        e.ppdPath = queuePpdPath(e.name);
-        e.ppdMakeModel = ppdManufacturer(e.name);
+        // 展示名优先用 printer-info（Description，如 "M6600NW series"），
+        // 其次服务端返回的型号；属性缺失时回退到直接读 PPD。
+        if (!info.isEmpty())
+            e.ppdMakeModel = info;
+        else if (!makeModel.isEmpty())
+            e.ppdMakeModel = makeModel;
+        else
+            e.ppdMakeModel = ppdManufacturer(e.name);
         if (e.makeAndModel.isEmpty()) e.makeAndModel = e.ppdMakeModel;
         if (e.makeAndModel.isEmpty()) e.makeAndModel = e.name;
-        e.isDefault = (e.name == defaultQueue);
+        if (accepting.compare(QLatin1String("false"), Qt::CaseInsensitive) == 0)
+            e.accepting = false;
+        // IPP_PRINTER_STOPPED(5)：队列被 cupsdisable 停用
+        if (state == QLatin1String("5"))
+            e.enabled = false;
         e.title = e.name;
-        const QString mark = e.isDefault ? tr("  ·  默认") : QString();
-        e.subtitle = QString(tr("已配置队列%1  ·  %2")).arg(mark,
-            e.protocols.join("/"));
         queues.append(e);
     }
     cupsFreeDests(numDests, dests);
 
-    // 一次性跑 lpstat -l -p 把每台队列的 printer-info（Description）拿到，
-    // 覆盖 PPD 默认的 "Printer - IPP Everywhere"——这样"已配置队列"的副标题
-    // 与 driverless 待添加项就能显示同一个品牌型号。
-    //
-    // 中文 lpstat -l 段落形如：
-    //   打印机 Pantum-BM4240ADW-Series ... 描述: Pantum BM4240ADW Series ...
-    // 这里以队列名为锚点切分段落，再在该段落里匹配 "描述：".
-    QProcess lpstat;
-    lpstat.start("lpstat", {"-l", "-p"});
-    if (lpstat.waitForFinished(8000)) {
-        const QString out = QString::fromLocal8Bit(lpstat.readAllStandardOutput());
-        static const QRegularExpression rxDes(
-            QStringLiteral("描述[\\s:]+\"([^\"]+)\""),
-            QRegularExpression::CaseInsensitiveOption);
-        for (PrinterEntry &e : queues) {
-            const int block = out.indexOf(e.name);
-            if (block < 0)
-                continue;
-            const int from = block + e.name.length();
-            // 段落边界：下一个队列的 "打印机 " 起始；找不到则取全文末尾
-            const int next = out.indexOf(QStringLiteral("打印机 "), from);
-            const int end = next < 0 ? out.length() : next;
-            const auto m = rxDes.match(out.mid(from, end - from));
-            if (m.hasMatch()) {
-                const QString d = m.captured(1).trimmed();
-                if (!d.isEmpty() && d != e.name) {
-                    e.ppdMakeModel = d;
-                    if (e.makeAndModel.isEmpty())
-                        e.makeAndModel = d;
-                }
-            }
-        }
+    for (PrinterEntry &e : queues) {
+        QStringList marks;
+        if (e.isDefault) marks << tr("默认");
+        if (!e.enabled) marks << tr("已停用");
+        if (!e.accepting) marks << tr("不接单");
+        e.subtitle = QString(tr("已配置队列  ·  %1")).arg(e.protocols.join("/"));
+        if (!marks.isEmpty())
+            e.subtitle += QStringLiteral("  ·  ") + marks.join(QStringLiteral(" / "));
     }
 
     return queues;
@@ -621,10 +645,6 @@ void PrintManager::refreshQueuesOnly()
         m_printers = watcher->result();
         m_queueRefreshRunning = false;
         watcher->deleteLater();
-        QStringList display;
-        for (const auto &p : std::as_const(m_printers))
-            display.append(p.title + "  |  " + p.subtitle);
-        m_model.setStringList(display);
         emit discoveryFinished();
     });
     watcher->setFuture(QtConcurrent::run([previous]() {
@@ -679,11 +699,6 @@ QString PrintManager::ppdManufacturer(const QString &queue)
     return {};
 }
 
-QString PrintManager::ppdModel(const QString &queue)
-{
-    return ppdManufacturer(queue);
-}
-
 QString PrintManager::ppdDriverPath(const QString &queue)
 {
     return queuePpdPath(queue);
@@ -732,6 +747,15 @@ bool PrintManager::addPrinter(const QString &name, const QString &uri,
         return false;
     }
 
+    // 本地 PPD 是文件路径，必须用 lpadmin -P：-m 只接受 lpinfo -m 列出的 model id
+    // 或 driver 接口（driverless:<uri>、everywhere、foomatic-…），传路径必然失败，
+    // 此前"手动选择本地 PPD"这条路是完全走不通的。
+    const bool driverIsPpdFile = !driver.isEmpty() && driver.startsWith(QLatin1Char('/'));
+    if (driverIsPpdFile && !QFileInfo(driver).isFile()) {
+        errMsg = tr("指定的本地 PPD 文件不存在：%1").arg(driver);
+        return false;
+    }
+
     // 很多新款网络打印机只广播 ipps://，但 TLS 证书配置不规范会导致添加失败。
     // 这里优先尝试构造对应的 ipp:// 明文地址（同一主机+路径，端口改为 631），
     // 失败再回退到原始 ipps://，让用户在无证书问题的路径下添加成功。
@@ -769,6 +793,8 @@ bool PrintManager::addPrinter(const QString &name, const QString &uri,
     // 驱动，经验证更稳。因此 dnssd:// 优先 everywhere，再兜底 driverless。
     auto buildPrimary = [&](const QString &u) {
         QStringList list;
+        if (driverIsPpdFile)
+            return list;   // 本地 PPD 走 -P，不参与 -m 的兜底序列
         if (!driver.isEmpty())
             list << driver;
         if (u.startsWith("dnssd://")) {
@@ -788,13 +814,21 @@ bool PrintManager::addPrinter(const QString &name, const QString &uri,
     QString lastUri;
     for (const QString &u : uriCandidates) {
         lastUri = u;
-        const QStringList primary = buildPrimary(u);
+        QStringList primary = buildPrimary(u);
+        if (primary.isEmpty())
+            primary << QString();   // 本地 PPD：只需一次 -P 尝试
         int round = 0;
         for (; round < 2 && code != 0; ++round) {
             if (round > 0)
                 QThread::sleep(2);
             for (const QString &m : primary) {
-                code = run({"lpadmin", "-p", name, "-v", u, "-m", m, "-E"}, out, err);
+                QStringList args{"lpadmin", "-p", name, "-v", u};
+                if (driverIsPpdFile)
+                    args << "-P" << driver;
+                else
+                    args << "-m" << m;
+                args << "-E";
+                code = run(args, out, err);
                 if (code == 0) break;
                 lastErr = err;
                 if (lastErr.isEmpty()) lastErr = out;
@@ -840,7 +874,11 @@ bool PrintManager::addPrinter(const QString &name, const QString &uri,
     // 顺带清理历史遗留的用户级 PageSize 覆盖：早期版本曾误用 lpoptions 写入
     // ~/.cups/lpoptions，那层覆盖会遮蔽 PPD 的真实值，导致在系统打印管理器里
     // 改过的纸张在本应用中读不到。传空值可单独解除该项，其余选项不受影响。
-    run({"lpoptions", "-p", name, "-o", "PageSize="}, out, err);
+    //
+    // 这条必须用 Never：一旦提权，lpoptions 写的是 root 的 ~/.cups/lpoptions，
+    // 清理落在完全错误的文件上，当前用户的覆盖层仍然遮蔽 PPD。
+    Privileges::run(QStringList{"lpoptions", "-p", name, "-o", "PageSize="},
+                    Privileges::Elevation::Never, &out, &err, 8000);
 
     run({"lpadmin", "-p", name, "-o", "PageSize=A4"}, out, err);
 
@@ -859,6 +897,7 @@ bool PrintManager::addPrinter(const QString &name, const QString &uri,
 
     // 回读 PPD 真实 make/model，写入队列信息（PPD 关联）
     m_lastAddedMakeModel = ppdManufacturer(name);
+    m_lastAddedUri = lastUri;
     // 优先以 caller 给出的 prettyName 为准——这是从 driverless 拿到的最准确型号，
     // PPD 里只有通用模板字符串。回读失败时仍能给 UI 提供有效文案。
     if (m_lastAddedMakeModel.isEmpty() && !prettyName.isEmpty())
@@ -888,9 +927,11 @@ void PrintManager::addPrinterAsync(const QString &name, const QString &uri,
         PrintManager worker;
         PrinterAddResult result;
         result.name = name;
-        result.uri = uri;
         result.ok = worker.addPrinter(name, uri, driver, prettyName, result.error);
         result.makeModel = worker.lastAddedMakeModel();
+        // 队列里落地的 URI 可能与传入的不同（ipps://host:443 → ipp://host:631），
+        // 调用方要拿实际值去匹配队列，否则成功提示的"驱动"一行会是空的。
+        result.uri = worker.lastAddedUri().isEmpty() ? uri : worker.lastAddedUri();
         return result;
     }));
 }
@@ -963,6 +1004,26 @@ bool PrintManager::setAccepting(const QString &name, bool accept, QString &errMs
     return true;
 }
 
+bool PrintManager::setEnabled(const QString &name, bool enable, QString &errMsg)
+{
+    // cupsenable / cupsdisable 修改系统队列的出纸状态，与 setAccepting 同属
+    // CUPS 队列管理写操作，走 Auto。
+    QString err;
+    const int code = Privileges::run(enable ? QStringLiteral("cupsenable")
+                                            : QStringLiteral("cupsdisable"),
+                                     {name},
+                                     Privileges::Elevation::Auto,
+                                     nullptr, &err, 8000);
+    if (code != 0) {
+        errMsg = err.trimmed();
+        if (errMsg.isEmpty())
+            errMsg = enable ? tr("启用队列失败（请确认当前用户在 lpadmin 组）")
+                            : tr("停用队列失败（请确认当前用户在 lpadmin 组）");
+        return false;
+    }
+    return true;
+}
+
 // 只负责发命令并返回结果，不弹对话框：
 // 业务层持有 UI 会让 PrintManager 无法在工作线程中安全复用，
 // 且此前用 nullptr 作 parent，对话框不会居中于主窗口。
@@ -975,14 +1036,25 @@ bool PrintManager::printTestPage(const QString &queue, QString *errorText)
         return false;
     }
 
-    // lp 只是把作业交给 CUPS，属队列操作：lpadmin 组直跑，否则由 Privileges 提权
+    const QStringList args{QStringLiteral("-d"), queue,
+                           QStringLiteral("-o"), QStringLiteral("media=a4"),
+                           QStringLiteral("/usr/share/cups/data/testprint")};
+
+    // lp 只是把作业交给 CUPS，普通用户本来就有权限，必须用 Never：
+    // 提权后作业会以 root 身份提交，属主变成 root，用户在 CUPS 任务列表里
+    // 既看不到也删不掉这条测试页。
     QString err;
-    const int code = Privileges::run(QStringLiteral("lp"),
-                                     {QStringLiteral("-d"), queue,
-                                      QStringLiteral("-o"), QStringLiteral("media=a4"),
-                                      QStringLiteral("/usr/share/cups/data/testprint")},
-                                     Privileges::Elevation::Auto,
-                                     nullptr, &err, 8000);
+    int code = Privileges::run(QStringLiteral("lp"), args,
+                               Privileges::Elevation::Never,
+                               nullptr, &err, 8000);
+
+    // 队列用 AllowedUsers 限定了可打印用户时，普通用户会被拒绝；此时提权重试一次。
+    if (code != 0 && Privileges::looksLikePermissionError(err)) {
+        code = Privileges::run(QStringLiteral("lp"), args,
+                               Privileges::Elevation::Auto,
+                               nullptr, &err, 8000);
+    }
+
     if (code != 0) {
         if (errorText) {
             *errorText = tr("测试页发送失败：")

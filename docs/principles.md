@@ -42,7 +42,8 @@ IPP-USB 免驱助手      IPP-USB 免驱助手设备发现      IPP-USB 免驱�
 
 ### 2.2 运行模式（`main.go`）
 - `udev` 模式：被 udev 拉起，当最后一个设备断开自动退出（无设备不常驻）。
-- `check` 模式：枚举设备，需要 root（直接访问 USB）。
+- `check` 模式：枚举设备。**命令本身不要求 root**，但非 root 枚举 libusb 设备需要对
+  `/dev/bus/usb/*` 有读写权；udev 规则已把节点设为 `root:lp 0664`，因此实际只有 `lp` 组可免提权。
 - `status` 模式：查看当前运行实例状态。
 - **注意**：`ipp-usb` 实例数 = 当前连接的支持 IPP-USB 设备数。
 
@@ -56,6 +57,104 @@ IPP-USB 免驱助手      IPP-USB 免驱助手设备发现      IPP-USB 免驱�
   - IPP-USB 免驱助手"扫描发现"为空时，应区分：
     - ipp-usb 未运行 / 未注册 `_uscan._tcp`（底层问题）
     - 设备本身不支持 eSCL 扫描（硬件能力问题，非软件缺陷）
+
+### 2.4 quirks 匹配规则（放行/黑名单）
+
+#### 段名与匹配键
+
+- **段名必须逐字节等于 ipp-usb 的 `MfgAndProduct`**（区分大小写的精确比较），
+  既不是 glob，也不等于 USB 描述符里的 `iManufacturer + iProduct`。
+- `MfgAndProduct` 由上游 `UsbDeviceInfo.FixUp()` 计算：
+  ```
+  MfgAndProduct = ProductName
+  if !strings.HasPrefix(ProductName, Manufacturer):   // 区分大小写
+      MfgAndProduct = Manufacturer + " " + ProductName
+  ```
+  其中 `Manufacturer` 是 ipp-usb 自己解析出的字段，**可能为空**；此时 `MfgAndProduct`
+  就只是 `ProductName`。实机 `232b:0f8e`：`iManufacturer="Pantum"`，
+  而 ipp-usb 的 `MfgAndProduct="BM4240ADW series"`——按 `iManufacturer + iProduct`
+  拼出来的段名必然失配。
+- **HWID 段自 0.9.31 起才被识别**：`[vvvv:pppp]`（权重 1000）与 `[vvvv:*]`（权重 1）。
+  `ParseHWIDPattern` 只认这两种形式，其余一律返回 nil，段名会退化成型号名 glob，
+  **永不命中且不报错**。HWID quirks 在读取 USB 设备信息**之前**就被取出，
+  因此 `MfgAndProduct` 为空时也能生效。
+  > deepin / UOS 源里的 ipp-usb 是 0.9.23，写 HWID 段完全无效。
+
+#### 可用键随版本变化
+
+| 键 | 取值 | 起始版本 |
+|---|---|---|
+| `blacklist` | `true` / `false` | 全部 |
+| `disable-fax` | `true` / `false` | 全部 |
+| `init-reset` | `none` / `soft` / `hard` | 全部 |
+| `init-delay` / `request-delay` | 纯整数毫秒（0.9.23 不认带单位的写法） | 全部 |
+| `usb-max-interfaces` | ≥ 1（0 会报错） | 全部 |
+| `http-*` | 任意字符串（HTTP 头覆盖） | 全部 |
+| `mfg` / `model` | 覆盖 `Manufacturer` / `ProductName` | 0.9.31 |
+| `disable-scan` | `true` / `false`（`device.go` 里置 `canScan = false`） | 0.9.34 |
+| `usb-send-delay(-threshold)`、`zlp-send`、`zlp-recv-hack`、`init-timeout`、`init-retry-partial` | — | 0.9.34 |
+
+- **未识别的键会被静默忽略**（两代引擎都一样），写错键名不会报错。
+- 所以"ipp-usb 的 quirks 只有一个 `blacklist` 键"并不成立：早期版本就有 6 个键
+  加 `http-*`，0.9.34 之后还有 `disable-scan`，本身就能做到"只禁扫描、保留打印"。
+  助手在 0.9.23 上仍然只能靠 sane-airscan 的 `[blacklist]` 实现该粒度（见 3.4）。
+- 本程序只写 `blacklist = true`：命中后整台设备被放弃（`ErrBlackListed`）。
+
+#### 两代匹配引擎
+
+- **0.9.23–0.9.28（叠加式）**：各 getter 是"任一命中段为 true 即为 true"。
+  更具体的段写 `blacklist = false` **压不住**其他文件里的 `true`，
+  取消黑名单只能**删段**。
+- **0.9.29+（逐键加权）**：`prioritizeAndSave` 按匹配权重取胜，更具体的段可以覆盖
+  宽泛的段；**同一段内重复键是硬错误**。
+- master 追加了双型号匹配（`CUPSMakeAndModel` + `LegacyMakeAndModel`）。
+
+#### 解析失败是致命的
+
+`readFile` 出错 → `LoadQuirksSet` → `ConfLoad`（`conf.go`）→ `main.go` 的
+`InitLog.Check(err)` → `logger.go` 里 `os.Exit(1)`。
+任一被扫描的 `.conf` 出现**段外键 / 非法值 / 段内重复键**，ipp-usb 就起不来，
+所有设备一起失效；`readDir` 只加载普通 `*.conf` 文件。
+
+> 因此助手写盘前先自校验（段外键、非法值、段内重复键、未知键、空段名、方括号），
+> 再原子替换（同目录临时文件 + 回读比对 + `mv`），写完跑 `ipp-usb status` 复核
+> （status 模式自身出错只打印、退出码恒为 0，非 0 只能来自 ConfLoad 失败），
+> 复核失败自动回滚到写盘前的状态。
+
+#### 配置文件路径
+
+搜索路径：`/etc/ipp-usb/quirks`（**0.9.20 起才扫描**）、`/usr/share/ipp-usb/quirks`、
+`<exe>/ipp-usb-quirks`；更早版本写 `/etc` 会静默失效。
+
+#### 日志格式（验证段名的唯一权威来源）
+
+- ≤ 0.9.30：设备信息里直接给 `MfgAndProduct:`；quirks 块形如 `Device quirks:`
+  + `from [段] (文件:行)` + `键 = 值`。
+- ≥ 0.9.31：不再打印 `MfgAndProduct:`，改为 `Manufacturer:` / `Product:`，
+  并新增 `Loading quirks for model: "..."`；quirks 块形如 `HWID quirks:` /
+  `Device quirks:` + `  [段]` + `    ; (文件:行)` + `    键 = 值`，
+  空块打印 `<标题>: EMPTY`。
+- 所有日志行都带 `DD-MM-YYYY HH:MM:SS: ` 前缀。
+- 助手同时兼容两种格式：取不到 `MfgAndProduct:` 时按同一算法由
+  `Manufacturer:` / `Product:` 推导，并识别 HWID 段。
+- **段名写错不会报错，只会静默失配**。助手保存规则后会读
+  `/var/log/ipp-usb/<vid>-<pid>-*.log`，逐条说明"已生效 / 尚未生效 /
+  日志里没有这个名称"。
+
+#### 端口复用（厂商驱动拿不到设备）
+
+`UsbDevHandle.Configure()` 会对该设备当前配置下的**所有** USB 接口
+`detachKernelDriver()`，随后只 claim IPP 接口。设备若同时暴露 `7/1/2`
+（usblp 打印类）接口，厂商驱动与 CUPS 的 `usb` 后端就都拿不到设备
+（`lpinfo -v` 里不会出现 `direct usb://`）。
+
+- `usb-max-interfaces` 只限制 IPP 连接数，**不能**解决这个问题；
+- udev 规则 `71-ipp-usb.rules` 用 `ENV{SYSTEMD_WANTS}+="ipp-usb.service"`，
+  单实例接管全部设备，无法按设备在 udev 侧排除；
+- → 唯一可行的 quirks 手段是把整机加入放行名单（`blacklist = true`）。
+
+助手据此提供只读的「端口复用冲突诊断」：设备日志接口表里有 `7/1/2` 且 ipp-usb
+正在接管该设备时列出冲突原因，可一键加入放行名单。
 
 ## 三、sane-airscan 关键原理
 
@@ -83,6 +182,20 @@ IPP-USB 免驱助手      IPP-USB 免驱助手设备发现      IPP-USB 免驱�
 - 设备兼容性好（Brother/Canon/Epson/HP 等），但存在大量厂商
   **quirk**（如 `quirk_localhost`、retry on 404/410），说明现实设备
   对协议实现不严格 → IPP-USB 免驱助手扫描时不要假设设备完全合规。
+
+### 3.4 配置加载与 `[blacklist]`（`airscan-conf.c`）
+
+- `conf_load_from_dir()` 先读 `<dir>/airscan.conf`，再 `opendir` 遍历 `<dir>/airscan.d/`
+  下的**全部文件**（无后缀过滤）。因此把规则放进 `airscan.d/` 既能被可靠加载，
+  又不会覆盖用户自己的 `airscan.conf`。
+- `[blacklist]` 段支持两个键：`model`（DNS-SD TXT 记录里的硬件型号）与
+  `name`（DNS-SD 网络名），均由 sane-airscan 用 `fnmatch` 做 **glob** 匹配。
+  ipp-usb 接管的设备，其网络名带 `" (USB)"` 后缀。
+- blacklist 只作用于**自动发现**，与 CUPS 打印链路无关 → 可以实现
+  "只禁 eSCL 扫描、保留 IPP 免驱打印"（对应 README 4.2）。
+- 判断"排除后是否还有别的后端接管"必须同时看两处：
+  `/etc/sane.d/dll.conf` **以及** `/etc/sane.d/dll.d/` 下的 drop-in 文件
+  （厂商驱动普遍走 drop-in，如奔图的 `dll.d/pantum_*`）；只看 `dll.conf` 会误判。
 
 ## 四、对「IPP-USB 免驱助手」开发的落地指导
 

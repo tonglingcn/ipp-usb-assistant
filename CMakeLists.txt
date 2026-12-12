@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.13)
 if(POLICY CMP0177)
     cmake_policy(SET CMP0177 NEW)
 endif()
-project(ipp-usb-assistant VERSION 1.0.1 LANGUAGES CXX)
+project(ipp-usb-assistant VERSION 1.0.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

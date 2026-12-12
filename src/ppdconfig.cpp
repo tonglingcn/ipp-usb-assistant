@@ -154,11 +154,18 @@ bool PpdConfig::apply(const QString &queue, const Options &opt, QString &errMsg)
                     Privileges::Elevation::Auto, nullptr, nullptr, 5000);
     Privileges::run(QStringLiteral("cupsenable"), {queue},
                     Privileges::Elevation::Auto, nullptr, nullptr, 5000);
-    // 通过 lpadmin -p <q> -o 触发 PPD 重载（部分版本需要）
-    Privileges::run(QStringLiteral("lpadmin"),
-                    {QStringLiteral("-p"), queue,
-                     QStringLiteral("-o"), QStringLiteral("printer-error-policy=retry-job")},
-                    Privileges::Elevation::Auto, nullptr, nullptr, 5000);
+    // 触发 CUPS 重载 PPD（部分版本需要）：写回刚设置好的页面大小，值与 PPD 里的
+    // *DefaultPageSize 一致，不引入任何额外语义。
+    //
+    // 早先这里用 printer-error-policy=retry-job 触发重载，会把队列的错误策略从
+    // CUPS 默认的 stop-printer 静默改成无限重试——设备卡纸或缺纸时会一直重试
+    // 而不是停下来提示用户，属于用户没有要求的副作用。
+    if (!opt.pageSize.isEmpty()) {
+        Privileges::run(QStringLiteral("lpadmin"),
+                        {QStringLiteral("-p"), queue,
+                         QStringLiteral("-o"), QStringLiteral("PageSize=") + opt.pageSize},
+                        Privileges::Elevation::Auto, nullptr, nullptr, 5000);
+    }
 
     return true;
 }

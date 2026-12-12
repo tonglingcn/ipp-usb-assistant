@@ -53,9 +53,6 @@ public:
 
     QString addedQueueName() const { return m_addedName; }
 
-protected:
-    void showEvent(QShowEvent *e) override;
-
 private slots:
     void onAutoRescan();
     void onAddClicked();
@@ -64,13 +61,11 @@ private slots:
 
 private:
     void buildUi();
-    void buildAutoPage();
     void selectCandidateFromList();
     void fillDriverCombo();
     void fetchLpinfoAsync();
 
     QString selectedDriver() const;
-    QString defaultNameFor(const QString &uri) const;
 
     QList<PrinterEntry> m_candidates;
     QString m_addedName;

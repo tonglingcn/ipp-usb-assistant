@@ -68,7 +68,7 @@ namespace
 
     // 判断一次失败的直跑是否"看起来像权限不足"。
     // CUPS 工具在这类情况下通常返回 1，信息走 stderr。
-    bool looksLikePermissionError(const QString &stderrText)
+    bool looksLikePermissionErrorImpl(const QString &stderrText)
     {
         static const QStringList needles = {
             QStringLiteral("not authorized"),
@@ -93,7 +93,8 @@ namespace
         QString err;
     };
 
-    ProcResult execSync(const QString &program, const QStringList &args, int timeoutMs)
+    ProcResult execSync(const QString &program, const QStringList &args, int timeoutMs,
+                        const QByteArray *stdinData = nullptr)
     {
         ProcResult r;
         QProcess proc;
@@ -101,6 +102,11 @@ namespace
         if (!proc.waitForStarted(5000)) {
             r.err = proc.errorString();
             return r;
+        }
+        if (stdinData) {
+            if (!stdinData->isEmpty())
+                proc.write(*stdinData);
+            proc.closeWriteChannel();
         }
         if (!proc.waitForFinished(timeoutMs)) {
             proc.kill();
@@ -113,6 +119,26 @@ namespace
         r.out = QString::fromLocal8Bit(proc.readAllStandardOutput());
         r.err = QString::fromLocal8Bit(proc.readAllStandardError());
         return r;
+    }
+
+    // Always 无条件提权；Auto 在不在 lpadmin 组时直接提权，
+    // 免得先跑一次注定失败的命令（慢，且会在 CUPS 日志里留无用记录）。
+    bool shouldElevateFirst(Privileges::Elevation mode)
+    {
+        return mode == Privileges::Elevation::Always
+               || (mode == Privileges::Elevation::Auto && !Privileges::canManageQueues());
+    }
+
+    ProcResult execForMode(const QString &program, const QStringList &args,
+                           Privileges::Elevation mode,
+                           int timeoutMs, const QByteArray *stdinData = nullptr)
+    {
+        if (shouldElevateFirst(mode)) {
+            QStringList pk;
+            pk << program << args;
+            return execSync(QStringLiteral("pkexec"), pk, timeoutMs, stdinData);
+        }
+        return execSync(program, args, timeoutMs, stdinData);
     }
 }
 
@@ -154,17 +180,9 @@ namespace Privileges
         return QStringLiteral("sudo usermod -aG %1 $USER").arg(group);
     }
 
-    bool willElevate(Elevation mode)
+    bool looksLikePermissionError(const QString &stderrText)
     {
-        switch (mode) {
-        case Elevation::Never:
-            return false;
-        case Elevation::Always:
-            return true;
-        case Elevation::Auto:
-            return !canManageQueues();
-        }
-        return false;
+        return looksLikePermissionErrorImpl(stderrText);
     }
 
     int run(const QString &program,
@@ -174,25 +192,11 @@ namespace Privileges
             QString *err,
             int timeoutMs)
     {
-        // 预判：Always 无条件提权；Auto 在不在 lpadmin 组时直接提权，
-        // 免得先跑一次注定失败的命令（慢，且会在 CUPS 日志里留无用记录）。
-        const bool elevateFirst = (mode == Elevation::Always)
-                                  || (mode == Elevation::Auto && !canManageQueues());
-        if (elevateFirst) {
-            QStringList pk;
-            pk << program << args;
-            const ProcResult r = execSync(QStringLiteral("pkexec"), pk, timeoutMs);
-            if (out) *out = r.out;
-            if (err) *err = r.err;
-            return r.code;
-        }
-
-        // 直跑（Never，或 Auto 且已在 lpadmin 组）
-        ProcResult r = execSync(program, args, timeoutMs);
+        ProcResult r = execForMode(program, args, mode, timeoutMs);
 
         // 兜底：Auto 模式下明明在 lpadmin 组却仍报权限不足
         // （例如管理员改过 CUPS 的 SystemGroup），退回提权重试一次。
-        if (mode == Elevation::Auto && r.code != 0 && looksLikePermissionError(r.err)) {
+        if (mode == Elevation::Auto && r.code != 0 && looksLikePermissionErrorImpl(r.err)) {
             QStringList pk;
             pk << program << args;
             const ProcResult r2 = execSync(QStringLiteral("pkexec"), pk, timeoutMs);
@@ -215,5 +219,19 @@ namespace Privileges
         if (argv.isEmpty())
             return -1;
         return run(argv.first(), argv.mid(1), mode, out, err, timeoutMs);
+    }
+
+    int runWithInput(const QString &program,
+                     const QStringList &args,
+                     Elevation mode,
+                     const QByteArray &stdinData,
+                     QString *out,
+                     QString *err,
+                     int timeoutMs)
+    {
+        const ProcResult r = execForMode(program, args, mode, timeoutMs, &stdinData);
+        if (out) *out = r.out;
+        if (err) *err = r.err;
+        return r.code;
     }
 }

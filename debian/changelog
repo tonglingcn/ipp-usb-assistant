@@ -1,3 +1,16 @@
+ipp-usb-assistant (1.0.2) unstable; urgency=medium
+
+  * Added an "unblock blacklist" tab in Advanced settings: it lists quirks
+    sections with blacklist = true and unblocks a single section with a
+    backup, atomic write, ipp-usb self-check and automatic rollback.
+  * Advanced settings layout: section titles share a row with their action
+    buttons, empty lists are hidden, list heights follow their content and
+    list text is readable in both themes.
+  * Saving an empty release-rule list over a file that still has rules now
+    asks for confirmation instead of wiping them.
+
+ -- 克亮 <315707022@qq.com>  Sat, 12 Dec 2026 11:27:00 +0800
+
 ipp-usb-assistant (1.0.1) unstable; urgency=medium
 
   * Unified deepin 25 (Qt 6 / DTK 6) and UOS 20 (Qt 5 / DTK 5) into a

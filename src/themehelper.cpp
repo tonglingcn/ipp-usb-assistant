@@ -196,8 +196,24 @@ const char *kBaseStyle = R"(
     QPushButton#addSuccessView:hover { background: [SUCCESS_HOVER]; }
 
     DListView { background: [CARD]; border-radius: 12px; border: 1px solid [BORDER]; outline: none; }
-    DListView::item { border-bottom: 1px solid [LIST_DIVIDER]; }
+    DListView::item { color: [TEXT]; border-bottom: 1px solid [LIST_DIVIDER]; }
+    DListView::item:selected { background: [NAV_ACTIVE_BG]; color: [NAV_ACTIVE_TEXT]; }
     DListView::item:last { border-bottom: none; }
+
+    /* 打印属性对话框：颜色必须随主题下发（此前内联写死深灰，深色主题下不可读） */
+    DLabel#propGroupTitle { font-size: 15px; font-weight: 600; }
+    DLabel#propOptionLabel { font-size: 13px; }
+    DLabel#propField { font-size: 13px; padding: 4px 0; }
+
+    /* 添加成功提示条内的图标与次要按钮 */
+    DLabel#addSuccessCheck {
+      background: #16a34a; color: #ffffff;
+      border-radius: 14px; font-size: 16px; font-weight: 900;
+    }
+    QPushButton#addSuccessClose {
+      border: 1px solid [BTN_BORDER]; border-radius: 7px; font-size: 12px;
+    }
+    QPushButton#addSuccessClose:hover { background: [HOVER]; }
 )";
 
 QString fill(const QString &base,
@@ -280,6 +296,10 @@ QString ThemeHelper::lightStyleSheet() const
         QPushButton#navBtn { color: #374151; }
         QPushButton#navBtn:hover { background: #f3f4f6; }
         QPushButton#navBtn:checked { background: #e6f2ff; color: #0066cc; border: 1px solid #c7e0ff; }
+        DLabel#propGroupTitle { color: #111827; }
+        DLabel#propOptionLabel { color: #4b5563; }
+        DLabel#propField { color: #374151; }
+        QPushButton#addSuccessClose { background: #ffffff; color: #374151; }
     )";
     QString s = themeColors + QString(kBaseStyle);
     return fill(s,
@@ -338,6 +358,10 @@ QString ThemeHelper::darkStyleSheet() const
         QPushButton#navBtn { color: #e0e0e0; }
         QPushButton#navBtn:hover { background: #2c2c2c; }
         QPushButton#navBtn:checked { background: #1f3a5f; color: #4ea1ff; border: 1px solid #2f5a8f; }
+        DLabel#propGroupTitle { color: #e8e8e8; }
+        DLabel#propOptionLabel { color: #c0c0c0; }
+        DLabel#propField { color: #d4d4d4; }
+        QPushButton#addSuccessClose { background: #2c2c2c; color: #e0e0e0; }
     )";
     QString s = themeColors + QString(kBaseStyle);
     return fill(s,

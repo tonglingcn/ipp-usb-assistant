@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QRegularExpression>
 #include <QtConcurrent>
 
 extern "C" {
@@ -18,36 +19,40 @@ ScannerManager::ScannerManager(QObject *parent)
 {
 }
 
-// 查询设备某选项的可用值列表（scanimage -d dev -A，秒级）。
-// 输出形如 "    --mode Color|Gray|Lineart [Color]"
-static QStringList optionValues(const QString &dev, const QString &opt)
+// 一次 scanimage -d dev -A 解析出该设备的全部选项取值（秒级）。
+// 输出形如 "    --mode Color|Gray|Lineart [Color]" / "    --source Flatbed|ADF [Flatbed]"。
+static QMap<QString, QStringList> deviceOptionValues(const QString &dev)
 {
+    QMap<QString, QStringList> result;
     QProcess p;
     p.start("scanimage", {"-d", dev, "-A"});
     if (!p.waitForFinished(10000))
-        return {};
+        return result;
     const QString out = QString::fromLocal8Bit(p.readAllStandardOutput());
+    static const QRegularExpression re(QStringLiteral("^--([A-Za-z0-9._-]+)\\s+(.*)$"));
     for (const QString &line : out.split('\n', kSkipEmptyParts)) {
         const QString t = line.trimmed();
-        if (!t.startsWith("--" + opt + ' '))
+        const auto m = re.match(t);
+        if (!m.hasMatch())
             continue;
         // 取 "Color|Gray|Lineart [Color]" 中括号前的值段
-        QString vals = t.mid(opt.size() + 3);
+        QString vals = m.captured(2);
         const int bracket = vals.indexOf('[');
         if (bracket >= 0)
             vals = vals.left(bracket);
         QStringList list;
         for (const QString &v : vals.split('|', kSkipEmptyParts))
             list.append(v.trimmed());
-        return list;
+        result.insert(m.captured(1), list);
     }
-    return {};
+    return result;
 }
 
-// SANE 枚举结果：设备名与其后端类别一一对应。
+// SANE 枚举结果：设备名、后端类别与各自的选项取值一一对应。
 struct ScanDeviceList {
     QStringList names;
     QList<ScanBackend> backends;
+    QList<QMap<QString, QStringList>> options;
 };
 
 ScanBackend ScannerManager::classifyBackend(const QString &name, const QString &type)
@@ -97,6 +102,27 @@ ScanBackend ScannerManager::backend(int index) const
     return m_backends.at(index);
 }
 
+QStringList ScannerManager::sources(int index) const
+{
+    if (index < 0 || index >= m_options.size())
+        return {};
+    return m_options.at(index).value(QStringLiteral("source"));
+}
+
+QStringList ScannerManager::colorModes(int index) const
+{
+    if (index < 0 || index >= m_options.size())
+        return {};
+    return m_options.at(index).value(QStringLiteral("mode"));
+}
+
+QString ScannerManager::deviceLabel(int index) const
+{
+    if (index < 0 || index >= m_deviceLabels.size())
+        return {};
+    return m_deviceLabels.at(index);
+}
+
 void ScannerManager::discover()
 {
     if (m_discoveryRunning || m_scanRunning)
@@ -104,8 +130,6 @@ void ScannerManager::discover()
 
     // SANE airscan 发现依赖 zeroconf 就绪，可能耗时 5~20 秒，
     // 必须在后台线程执行，避免冻结 UI
-    m_model.setStringList({QObject::tr("正在发现扫描仪（需 10~20 秒，请稍候）…")});
-
     m_discoveryRunning = true;
     auto *watcher = new QFutureWatcher<ScanDeviceList>(this);
     connect(watcher, &QFutureWatcher<ScanDeviceList>::finished, this, [this, watcher]() {
@@ -115,22 +139,15 @@ void ScannerManager::discover()
 
         m_devices = found.names;
         m_backends = found.backends;
+        m_options = found.options;
 
-        // 为每个设备探测扫描源（Flatbed/ADF），生成带标注的显示名。
-        // 这是必要的：同一个物理设备的多个 eSCL 端点会列成多个设备，
-        // 其中 ADF-only 的端点在无纸时会报 "Document feeder out of documents"，
-        // 用户无法从原始名称区分，所以必须标注来源。
+        // 显示名里的 [Flatbed]/[ADF] 标注依赖每个设备的选项探测结果，
+        // 探测已在工作线程里做完（此前在 finished 回调里逐台跑 scanimage -A，
+        // 每台最长 10 秒，界面会整段卡死）。
         m_deviceLabels.clear();
-        for (const QString &dev : m_devices)
-            m_deviceLabels << formatDeviceLabel(dev, optionValues(dev, "source"));
+        for (int i = 0; i < m_devices.size(); ++i)
+            m_deviceLabels << formatDeviceLabel(m_devices.at(i), sources(i));
 
-        if (m_devices.isEmpty()) {
-            m_model.setStringList({QObject::tr(
-                "未发现扫描仪：免驱扫描需设备支持 eSCL 且 ipp-usb 与 avahi-daemon 已启动；"
-                "若使用厂商自带 SANE 驱动，请确认驱动已正确安装")});
-        } else {
-            m_model.setStringList(m_deviceLabels);
-        }
         emit discoveryFinished(!m_devices.isEmpty());
     });
     watcher->setFuture(QtConcurrent::run([]() {
@@ -162,6 +179,11 @@ void ScannerManager::discover()
             }
         }
         sane_exit();
+
+        // 逐台探测选项（每台最长 10 秒），同样必须留在工作线程里。
+        for (const QString &dev : std::as_const(found.names))
+            found.options.append(deviceOptionValues(dev));
+
         return found;
     }));
 }
@@ -214,7 +236,10 @@ void ScannerManager::scan(int deviceIndex, const ScanOptions &opts)
 
     // 使用完整 SANE 设备名（含空格），不做切分
     const QString dev = m_devices.at(deviceIndex);
-    const ScanBackend backend = this->backend(deviceIndex);
+    // 发现阶段已探测过该设备的选项，直接复用；
+    // 万一设备列表在发现之后才变化（探测结果为空），工作线程里再补探一次。
+    const QStringList knownModes = colorModes(deviceIndex);
+    const QStringList knownSources = sources(deviceIndex);
 
     QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation));
     const QString out = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
@@ -229,10 +254,15 @@ void ScannerManager::scan(int deviceIndex, const ScanOptions &opts)
         watcher->deleteLater();
         emit scanFinished(result.ok, result.outPath, result.error);
     });
-    watcher->setFuture(QtConcurrent::run([dev, backend, opts, out]() {
-        // 参数能力探测同样可能阻塞数秒，必须和正式扫描一起放到工作线程。
-        const QStringList modes = optionValues(dev, "mode");
-        const QStringList sources = optionValues(dev, "source");
+    watcher->setFuture(QtConcurrent::run([dev, opts, out, knownModes, knownSources]() {
+        QStringList modes = knownModes;
+        QStringList sources = knownSources;
+        if (modes.isEmpty() && sources.isEmpty()) {
+            // 参数能力探测可能阻塞数秒，必须和正式扫描一起留在工作线程。
+            const auto all = deviceOptionValues(dev);
+            modes = all.value(QStringLiteral("mode"));
+            sources = all.value(QStringLiteral("source"));
+        }
 
         QStringList args;
         args << "--format=png"
@@ -255,13 +285,16 @@ void ScannerManager::scan(int deviceIndex, const ScanOptions &opts)
                 args << "--mode" << mode;
         }
 
-        // 扫描来源：优先平板（预览场景），避免 ADF 缺纸报错。
+        // 扫描来源：用户在下拉框里选了才传；没选时优先平板（预览场景），
+        // 避免 ADF 缺纸报错。
         //
-        // 仅对免驱 eSCL 设备传递：airscan/escl 的 source 选项名与取值固定
-        // （Flatbed / ADF）。而厂商原生 SANE 驱动差异极大——部分机型没有
-        // source 选项，或取值不同，强行传递会直接报 invalid option。
-        if (backend == ScanBackend::Escl && sources.contains("Flatbed"))
-            args << "--source" << "Flatbed";
+        // 只传设备自己上报过的取值，因此对厂商原生驱动同样安全——
+        // 早先"仅 eSCL 才传 --source"的限制让 ADF 永远用不上。
+        QString source = opts.source;
+        if (source.isEmpty() && sources.contains(QStringLiteral("Flatbed")))
+            source = QStringLiteral("Flatbed");
+        if (!source.isEmpty() && sources.contains(source))
+            args << "--source" << source;
 
         args << "-d" << dev;
 

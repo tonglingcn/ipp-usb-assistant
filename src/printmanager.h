@@ -2,9 +2,7 @@
 
 #include <QObject>
 #include <QRegularExpression>
-#include <QStringListModel>
 #include <QUrl>
-#include <QDateTime>
 
 /**
  * 一台打印机的统一抽象：
@@ -18,15 +16,14 @@ struct PrinterEntry {
     QString makeAndModel;  // 厂商型号（如 "Pantum BM4240ADW Series A3024A"）
     QString location;      // 设备位置（来自 dnssd txt record 或 driverless 反查）
     QStringList protocols; // 支持的协议：[ipp, ipps, dnssd, socket, lpd, usb]
-    QString ppdPath;        // 队列对应的 PPD 路径
     QString ppdMakeModel;  // PPD 内部的 *PCFileName / *Manufacturer-*Model
-    QDateTime lastUsed;    // 队列最后使用时间（lpstat -t 解析）
     bool everywhere = false;    // 是否支持 IPP Everywhere（driverless 免驱）
 
     // 状态
     bool isQueue = false;          // true = 已配置 CUPS 队列
     bool isDefault = false;        // 是否为默认队列
-    bool accepting = true;         // 是否接受新任务
+    bool accepting = true;         // 是否接受新任务（lpstat -a）
+    bool enabled = true;           // 队列是否启用（lpstat -l -p，未被 cupsdisable）
 
     // 显示
     QString title;       // 用于主列表展示的主标题
@@ -98,9 +95,11 @@ public:
     /// 启用 / 拒绝队列接受新任务（cupsaccept / cupsreject）
     bool setAccepting(const QString &name, bool accept, QString &errMsg);
 
+    /// 启用 / 停用队列出纸（cupsenable / cupsdisable）
+    bool setEnabled(const QString &name, bool enable, QString &errMsg);
+
     /// 查询队列的 PPD 文件第一行属性（同步，可能抛错）
     static QString ppdManufacturer(const QString &queue);
-    static QString ppdModel(const QString &queue);
     static QString ppdDriverPath(const QString &queue);
 
     /// 根据 URI 生成可读显示名
@@ -122,10 +121,13 @@ public:
     /// 最近一次添加成功后，回读的 PPD 厂商型号（用于成功提示更精确）
     QString lastAddedMakeModel() const;
 
+    /// 最近一次添加实际落地使用的 device-uri。
+    /// addPrinter() 可能把 ipps://host:443 改写成 ipp://host:631 再建队列，
+    /// 队列里的 URI 因此与调用方传入的原始 URI 不同，调用方需要用这个值做匹配。
+    QString lastAddedUri() const { return m_lastAddedUri; }
+
     /// 当前发现的打印机列表
     QList<PrinterEntry> printers() const { return m_printers; }
-
-    QStringListModel *model() { return &m_model; }
 
 signals:
     void discoveryFinished();
@@ -141,9 +143,9 @@ private:
     void publishDiscovery(const QList<PrinterEntry> &discovered,
                           const QList<PrinterEntry> &queues);
 
-    QStringListModel m_model;
     QList<PrinterEntry> m_printers;
     QString m_lastAddedMakeModel;
+    QString m_lastAddedUri;
     bool m_addPrinterRunning = false;
     bool m_discoveryRunning = false;
     bool m_queueRefreshRunning = false;

@@ -47,6 +47,8 @@ private slots:
     void onAddPrinterFinished(const PrinterAddResult &result);
     void onDriverTweak();
     void onDeletePrinter();
+    void onSetDefaultPrinter();
+    void onToggleQueueState();
     void onShowPrinterProperties();
     void onTestPage();
     void onPrinterSelectionChanged();
@@ -54,9 +56,11 @@ private slots:
     void showAddSuccessToast(const QString &queue, const PrinterEntry &e);
     void refreshScan();
     void onScanDiscovery(bool found);
+    void updateScanSourceCombo();
     void onScanFinished(bool ok, const QString &outPath, const QString &errMsg);
     void onOpenScanImage();
     void onSaveScanImage();
+    void onShowReport();   // 导出环境诊断报告
     void disableButtonFocus();   // 禁止按钮焦点，避免随机出现椭圆圈
     void showAbout();   // 打开关于对话框
 
@@ -103,6 +107,7 @@ private:
     QPushButton *m_btnInstall{};
     QPushButton *m_btnReinstall{};     // 已安装但启动失败/异常时的一键重装
     QPushButton *m_btnOffline{};       // 百度网盘离线下载入口
+    QPushButton *m_btnReport{};        // 导出诊断报告
     QFrame *m_offlinePanel{};
     bool m_offlineShown = false;
 
@@ -111,10 +116,13 @@ private:
     QPushButton *m_btnDeletePrinter{};
     QPushButton *m_btnPrinterProps{};   // 新增：打印属性（PPD 选项）
     QPushButton *m_btnDriverTweak{};    // 原“打印属性”按钮，现改为“驱动微调"
+    QPushButton *m_btnSetDefault{};     // 设为默认队列
+    QPushButton *m_btnQueueState{};     // 暂停接单 / 恢复接单 / 启用队列
 
     // 扫描页控件
     QComboBox *m_scanResCombo{};        // 分辨率
     QComboBox *m_scanModeCombo{};       // 色彩模式
+    QComboBox *m_scanSourceCombo{};     // 扫描源（平板 / ADF）
     DLabel *m_scanPreview{};            // 内嵌扫描预览
     QPushButton *m_btnOpenScan{};       // 打开图片
     QPushButton *m_btnSaveScan{};       // 保存文件（PNG/JPEG/PDF）

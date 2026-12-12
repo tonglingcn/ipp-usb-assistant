@@ -1,14 +1,16 @@
 #pragma once
 
+#include <QMap>
 #include <QObject>
-#include <QStringListModel>
+#include <QStringList>
 
 /**
- * 扫描参数：分辨率与色彩模式
+ * 扫描参数：分辨率、色彩模式与扫描源
  */
 struct ScanOptions {
     int resolution = 300;        // DPI：75 / 150 / 300 / 600
     QString colorMode = "Color"; // SANE mode 选项值：Color / Gray / Lineart
+    QString source;              // SANE source 选项值（Flatbed / ADF …）；空 = 自动（优先平板）
 };
 
 /**
@@ -56,11 +58,19 @@ public:
     /// @param deviceIndex 设备在 devices() 中的下标；-1 表示第一台可用设备
     void scan(int deviceIndex, const ScanOptions &opts);
 
-    QStringListModel *model() { return &m_model; }
     QStringList devices() const { return m_devices; }
 
     /// 指定设备的后端类别；下标越界时返回 Unknown
     ScanBackend backend(int index) const;
+
+    /// 指定设备支持的扫描源（Flatbed / ADF …）；下标越界返回空列表
+    QStringList sources(int index) const;
+
+    /// 指定设备支持的色彩模式（Color / Gray / Lineart …）；下标越界返回空列表
+    QStringList colorModes(int index) const;
+
+    /// 界面显示名：原始设备名 + [扫描源] 标注，例如 "airscan:e0:… [Flatbed, ADF]"
+    QString deviceLabel(int index) const;
 
     /// 当前设备列表是否包含真实扫描仪（过滤提示文案）
     bool hasDevices() const;
@@ -82,10 +92,13 @@ private:
     /// airscan:e0:... [Flatbed] / airscan:e1:... [ADF]
     static QString formatDeviceLabel(const QString &dev, const QStringList &sources);
 
-    QStringListModel m_model;
     QStringList m_devices;       // 完整 SANE 设备名（scanimage -d 使用）
     QStringList m_deviceLabels;  // 界面显示名（含扫描源标注）
     QList<ScanBackend> m_backends;  // 与 m_devices 一一对应的后端类别
+    // 与 m_devices 一一对应：发现阶段一次 scanimage -A 解析出的全部选项取值。
+    // 扫描时直接复用，既避免每次扫描重跑两次 scanimage -A，
+    // 也让扫描源下拉框能如实列出设备支持的 Flatbed / ADF。
+    QList<QMap<QString, QStringList>> m_options;
     bool m_discoveryRunning = false;
     bool m_scanRunning = false;
 };

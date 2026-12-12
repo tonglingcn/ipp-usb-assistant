@@ -28,13 +28,13 @@
 
 ```bash
 # 以 amd64 为例，其他架构替换包名中的架构字段
-sudo apt install ./ipp-usb-assistant_1.0.1_amd64.deb
+sudo apt install ./ipp-usb-assistant_1.0.2_amd64.deb
 ```
 
 | 文件 | 说明 |
 |---|---|
-| `ipp-usb-assistant_1.0.1_<arch>.deb` | 主包（约 216–239 KB） |
-| `ipp-usb-assistant-dbgsym_1.0.1_<arch>.deb` | 调试符号包，普通用户无需下载 |
+| `ipp-usb-assistant_1.0.2_<arch>.deb` | 主包（约 216–239 KB） |
+| `ipp-usb-assistant-dbgsym_1.0.2_<arch>.deb` | 调试符号包，普通用户无需下载 |
 
 安装后可从启动器搜索「IPP-USB」打开。
 
@@ -54,10 +54,21 @@ sudo apt install ./ipp-usb-assistant_1.0.1_amd64.deb
 
 侧边栏实时显示环境结论（就绪 / 部分就绪 / 不可用），未就绪时给出修复指引。
 
+**导出诊断报告**：把完整检测报告导出为纯文本（含服务状态、已连接设备、结论），
+可直接贴给支持人员；弹窗内支持一键「复制全部」。
+
 ### 2. 打印管理
 
 - **发现设备**：`driverless` 列出支持 IPP-USB 的打印机（ipp:// URI），并合并 CUPS 已配置队列
-- **添加打印机**：对发现的 driverless URI，通过 `pkexec lpadmin -p <队列> -v <URI> -m driverless -E` 建立 CUPS 队列（免厂商 PPD）
+- **添加打印机**：对发现的 driverless URI，通过 `pkexec lpadmin -p <队列> -v <URI> -m driverless -E` 建立 CUPS 队列（免厂商 PPD）；
+  手动选择本地 PPD 时改用 `lpadmin -P <PPD 文件>`（`-m` 只能接受 lpinfo 列出的模型标识，不能接受文件路径）
+- **队列管理**：
+  - **设为默认**：写 `lpoptions -d <队列>`（用户级默认队列）
+  - **暂停接单 / 恢复接单**：`cupsdisable` / `cupsenable`（队列停止接单时列表会标注「已停用」）
+  - **启用队列**：队列被禁用（disabled）时一键同时恢复接单与启用
+  - 列表副标题实时标注「默认 / 已停用 / 不接单」
+- **打印属性**：按「纸张 / 质量 / 双面 / 布局 / 输出 / 高级」分组展示 PPD 安装选项与 CUPS 通用选项，
+  改动通过 `lpadmin -p <队列> -o Name=Value` 写回队列默认选项，对所有用户生效
 - **驱动微调（重点）**：针对免驱生成的 PPD 做关键修正：
   - 默认页面大小（`*DefaultPageSize`）
   - **双面长边翻页实机修正**（`*cupsBackSide: Normal` ↔ `Rotated`）
@@ -68,9 +79,12 @@ sudo apt install ./ipp-usb-assistant_1.0.1_amd64.deb
 
 基于 SANE + `sane-airscan` (eSCL)，发现 USB eSCL 扫描仪并扫描。
 
-- 支持在设备列表中选择目标扫描仪
-- 可调扫描参数：分辨率（75/150/300/600 DPI）与色彩模式（彩色/灰度/黑白）
+- 支持在设备列表中选择目标扫描仪（列表标题带 `[Flatbed]` / `[ADF]` 标注）
+- 可调扫描参数：分辨率（75/150/300/600 DPI）、色彩模式（彩色/灰度/黑白）与**扫描源**（平板 / ADF）
+  > 扫描源下拉框的取值来自发现阶段对所选设备执行的一次 `scanimage -d <设备> -A` 探测结果，
+  > 只列出设备真实支持的源；设备不支持该选项时下拉框置灰并回退到设备默认。
 - 扫描结果内嵌预览，可一键打开原图（保存至图片目录）
+- 当前用户不在 `scanner` 组时，页面顶部给出加组命令提示
 
 USB eSCL 扫描依赖 `ipp-usb` 与 `avahi-daemon` 的 mDNS 回环发现（通常需 15–20 秒）。
 
@@ -86,12 +100,52 @@ USB eSCL 扫描依赖 `ipp-usb` 与 `avahi-daemon` 的 mDNS 回环发现（通�
 
 #### 4.1 ipp-usb 整机放行（接管过滤）
 
-写入 `/etc/ipp-usb/quirks/ipp-usb-driverless-assistant.conf`，按设备名称
-（`iManufacturer + iProduct`）把整台设备加入 ipp-usb 黑名单。
+按设备名称把整台设备加入 ipp-usb 黑名单。
 
 - 生效后 ipp-usb 完全不接管该设备，**打印与扫描一并交还原厂驱动**
 - 需重新插拔设备或重启 ipp-usb 服务
-- 段名必须等于 ipp-usb 的 `MfgAndProduct`，程序已复刻其 `FixUp()` 算法自动计算
+
+**写入路径随 ipp-usb 版本而定**：`/etc/ipp-usb/quirks` 自 **0.9.20** 起才会被扫描，
+更早版本只读 `/usr/share/ipp-usb/quirks` 与 `<exe>/ipp-usb-quirks`。
+程序会用 `dpkg-query` 读取已安装版本，自动选择有效路径；
+保存时若另一条路径下还留着旧版本写的规则文件，会一并删除，避免删掉的规则继续生效。
+
+**段名必须逐字节等于 ipp-usb 的 `MfgAndProduct`**，写错不会报错，只会静默失配。因此：
+
+1. 优先取 `/var/log/ipp-usb/<vid>-<pid>-*.log` 里的 `MfgAndProduct:`（权威值）；
+   0.9.31 起日志不再打印该字段，程序会改用 `Manufacturer:` / `Product:`
+   按上游同一算法推导，或取 `Loading quirks for model: "..."`
+2. 拿不到日志时才按上游 `UsbDeviceInfo.FixUp()` 算法由 USB 描述符推算，并标记为「未核实」，
+   添加规则前会弹出风险确认
+3. 注意 `MfgAndProduct` **不等于** `iManufacturer + iProduct`：ipp-usb 的 `Manufacturer`
+   字段可能为空（实机 `232b:0f8e`：`iManufacturer="Pantum"`，而 `MfgAndProduct="BM4240ADW series"`）
+4. 段名里不能有方括号、换行、控制字符或反斜杠，添加时会被直接拒绝
+
+**写盘是"校验 → 原子替换 → 复核 → 失败回滚"**：ipp-usb 加载 quirks 是全有或全无，
+任一被扫描的 `.conf` 出现段外键、非法值或段内重复键，服务会直接起不来、所有设备一起失效。
+因此保存前先按它的解析规则自校验，写同目录临时文件并回读比对后 `mv` 原子替换，
+再用 `ipp-usb status` 复核（该模式自身出错只打印、退出码恒为 0，非 0 只能来自配置解析失败），
+复核失败自动回滚到保存前的状态。
+
+**规则语义随版本变化**：
+
+| 版本 | 行为 |
+|---|---|
+| 0.9.23–0.9.28 | 叠加式：任一命中段为 `true` 即生效，更具体的段写 `blacklist = false` 压不住其他文件的 `true`，**取消放行只能删段** |
+| 0.9.29+ | 逐键按匹配权重取胜，更具体的段可以覆盖宽泛的段；段内重复键是硬错误 |
+| 0.9.31+ | 新增 HWID 段 `[vvvv:pppp]` / `[vvvv:*]`；其余写法会退化成型号名 glob，永不命中且不报错 |
+
+> deepin / UOS 源里的 ipp-usb 是 **0.9.23**：写 HWID 段完全无效，取消放行只能删段。
+
+保存后会读取设备日志，逐条说明该规则「已生效 / 尚未生效 / 日志里没有这个名称」，
+用于确认段名是否写对。
+
+**端口复用冲突诊断（只读）**：ipp-usb 接管设备时会对该设备的**全部** USB 接口
+detach 内核驱动，设备若同时暴露 `7/1/2`（usblp 打印类）接口，厂商驱动与 CUPS 的
+`usb` 后端就拿不到设备（`lpinfo -v` 里没有 `direct usb://`）。
+`usb-max-interfaces` 只限制 IPP 连接数，解决不了这个问题；udev 侧是单实例接管全部设备，
+也无法按设备排除——只能把整机加入放行名单。页内「端口复用冲突诊断」会列出这类设备
+及触发原因，并支持一键加入放行名单。
 
 #### 4.2 扫描通道排除（sane-airscan blacklist）
 
@@ -104,12 +158,14 @@ USB eSCL 扫描依赖 `ipp-usb` 与 `avahi-daemon` 的 mDNS 回环发现（通�
 - 放在 `airscan.d/` 下是因为 `conf_load_from_dir()` 会遍历该目录，
   既不干扰用户自己的 `airscan.conf`，又能被可靠加载
 
-**为什么需要 4.2**：ipp-usb 上游的 quirks 只有一个 `blacklist` 键，命中后整台设备
-被放弃（`ErrBlackListed`），无法做到「只禁扫描、保留打印」。而 sane-airscan 提供按
-设备的 `name` / `model` 过滤，且只作用于自动发现、与 CUPS 打印链路无关，
-因此可实现这一粒度。
+**为什么需要 4.2**：在 deepin / UOS 源里的 ipp-usb（0.9.23）上，命中 quirks 的
+`blacklist` 后整台设备被放弃（`ErrBlackListed`），没有"只禁扫描"的键，
+无法做到「只禁扫描、保留打印」。（`disable-scan` 自 **0.9.34** 起才有。）
+而 sane-airscan 提供按设备的 `name` / `model` 过滤，且只作用于自动发现、
+与 CUPS 打印链路无关，因此可实现这一粒度。
 
-> **注意**：排除前程序会检查 `/etc/sane.d/dll.conf` 是否还有 airscan 之外的后端。
+> **注意**：排除前程序会检查 `/etc/sane.d/dll.conf` **以及** `/etc/sane.d/dll.d/` 下的 drop-in 文件
+> 是否还有 airscan 之外的后端（厂商驱动普遍走 drop-in，例如奔图的 `dll.d/pantum_*`）。
 > 若没有，排除后该设备的扫描功能将完全不可用，此时会弹出确认提示。
 
 ## 从源码构建
@@ -152,11 +208,15 @@ sudo apt install build-essential cmake debhelper \
 
 | 类别 | 覆盖操作 | 策略 |
 |---|---|---|
-| `Never` | `lpinfo`、`driverless`、`lpoptions`、`scanimage` 等只读探测 | 永不提权 |
+| `Never` | `lpinfo`、`driverless`、`lpoptions`、`lsusb`、`airscan-discover`、`scanimage` 等只读探测 | 永不提权 |
 | `Auto` | `lpadmin`、`cupsaccept`、`cupsenable`（CUPS 队列管理） | 在 `lpadmin` 组则直跑，否则自动 `pkexec` |
 | `Always` | 写 `/etc/cups/ppd`、`systemctl`、`apt-get`、写 quirks 与 airscan 配置 | 必须 root |
 
 要点：
+
+- **所有外部命令都经由 `Privileges` 执行**，包括「以 root 身份落盘配置文件」这类需要喂 stdin 的操作
+  （`Privileges::runWithInput` + `tee`），不再由各模块自行拼 `pkexec`。
+- 需要 root 的操作在执行前会先检查 `Privileges::polkitAvailable()`，缺 `pkexec` 时直接给出明确提示。
 
 - **写 PPD 即使身在 `lpadmin` 组也需 root**：`/etc/cups/ppd` 为 `root:lp 755`，组 `lp` 只有 `r-x`。
 - **`ipp-usb check` 本身不需要 root**（上游 `main.go` 中 check/status 模式均免 root 检查），
@@ -214,8 +274,8 @@ sudo apt install build-essential cmake debhelper \
 推送形如 `v*` 的 tag 即自动构建并发布：
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
 流程：三架构并行构建 → 上传 artifact → 聚合生成 Release 并上传全部 `.deb`。

@@ -67,6 +67,16 @@ namespace Privileges
             QString *err = nullptr,
             int timeoutMs = 30000);
 
-    // 实际执行时是否会走 pkexec（用于界面上提前告知用户将弹出授权框）
-    bool willElevate(Elevation mode);
+    // 与 run() 相同，但把 stdinData 写入进程标准输入后关闭写通道。
+    // 用于"用 tee 以 root 身份落盘配置文件"这类必须喂数据的提权操作。
+    int runWithInput(const QString &program,
+                     const QStringList &args,
+                     Elevation mode,
+                     const QByteArray &stdinData,
+                     QString *out = nullptr,
+                     QString *err = nullptr,
+                     int timeoutMs = 30000);
+
+    // 判断一段 stderr 是否"看起来像权限不足"，供调用方决定要不要提权重试。
+    bool looksLikePermissionError(const QString &stderrText);
 }

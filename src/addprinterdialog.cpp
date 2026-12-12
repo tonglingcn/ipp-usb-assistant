@@ -166,24 +166,9 @@ void AddPrinterDialog::buildUi()
 
 }
 
-void AddPrinterDialog::buildAutoPage()
-{
-    // （已合并到 buildUi 中以简化布局）
-}
-
-void AddPrinterDialog::showEvent(QShowEvent *e)
-{
-    QDialog::showEvent(e);
-}
-
 QString AddPrinterDialog::selectedDriver() const
 {
     return m_driverCombo->currentData().toString();
-}
-
-QString AddPrinterDialog::defaultNameFor(const QString &uri) const
-{
-    return PrintManager::makeDefaultName(uri);
 }
 
 void AddPrinterDialog::selectCandidateFromList()

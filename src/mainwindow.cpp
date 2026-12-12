@@ -5,6 +5,7 @@
 #include "printpropertiesdialog.h"
 #include "twolineitemdelegate.h"
 #include "addprinterdialog.h"
+#include "themehelper.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -17,6 +18,7 @@
 #include <QDir>
 #include <QFile>
 #include <QTextStream>
+#include <QPlainTextEdit>
 #include <QStandardItemModel>
 #include <QButtonGroup>
 #include <QRegularExpression>
@@ -41,16 +43,31 @@
 #include <DSuggestButton>
 #include <DIconTheme>
 #include <DApplication>
+#include <DGuiApplicationHelper>
 #include "qtcompat.h"
 
 namespace {
 
+bool isDarkTheme()
+{
+    return Dtk::Gui::DGuiApplicationHelper::instance()->themeType()
+           == Dtk::Gui::DGuiApplicationHelper::DarkType;
+}
+
 /// 状态徽章内联样式（运行中/已停止/未安装）
 QString badgeStyle(const QString &bg, const QString &fg)
 {
+    // 徽章背景是半透明色，叠在深色卡片上会变暗，前景必须同步提亮，
+    // 否则深色主题下文字与底色对比度只有 2:1 左右。
+    QString color = fg;
+    if (isDarkTheme()) {
+        const QColor c(fg);
+        if (c.isValid())
+            color = c.lighter(190).name();
+    }
     return QString("color: %1; background: %2; border-radius: 10px;"
                    "padding: 2px 10px; font-size: 11px; font-weight: 600;")
-        .arg(fg, bg);
+        .arg(color, bg);
 }
 
 QStandardItem *makeItem(const QString &title, const QString &subtitle,
@@ -154,6 +171,14 @@ MainWindow::MainWindow(QWidget *parent)
     // 若当前用户不在 lpadmin 组，立刻显示提示（不必等 main.cpp 的延后调用）
     if (!Privileges::canManageQueues())
         showPrivilegeNotice();
+
+    // 主题切换时，内联样式（徽章、侧栏状态框）不会跟着全局样式表自动更新，
+    // 这里手动重刷一次，否则切到深色后这些文字会看不清。
+    connect(&ThemeHelper::instance(), &ThemeHelper::themeChanged,
+            this, [this](Dtk::Gui::DGuiApplicationHelper::ColorType) {
+        updateServiceCards();
+        updateEnvStatus();
+    });
 
     refreshEnv();
     lightRefreshPrint();   // 只读已配置队列，不自动做全量发现（由「发现设备」按钮触发）
@@ -627,6 +652,11 @@ void MainWindow::setupEnvPage()
     qcBtnRow->addWidget(m_btnReinstall);
     qcBtnRow->addWidget(m_btnOffline);
     qcBtnRow->addStretch();
+    m_btnReport = new QPushButton(tr("导出诊断报告"));
+    m_btnReport->setObjectName("secondaryAction");
+    m_btnReport->setFixedHeight(34);
+    m_btnReport->setToolTip(tr("把服务状态与已连接设备整理成文本，便于反馈问题时直接粘贴"));
+    qcBtnRow->addWidget(m_btnReport);
     qcBtnRow->addWidget(btnRecheck);
     qcLayout->addLayout(qcBtnRow);
 
@@ -700,6 +730,7 @@ void MainWindow::setupEnvPage()
 
     connect(m_btnQuickCheck, &QPushButton::clicked, this, &MainWindow::onQuickCheck);
     connect(btnRecheck, &QPushButton::clicked, this, &MainWindow::refreshEnv);
+    connect(m_btnReport, &QPushButton::clicked, this, &MainWindow::onShowReport);
     connect(m_btnInstall, &QPushButton::clicked, this, &MainWindow::onInstallIppUsb);
     connect(m_btnReinstall, &QPushButton::clicked, this, &MainWindow::onReinstallIppUsb);
     connect(m_btnOffline, &QPushButton::clicked, this, [this]() {
@@ -1000,24 +1031,34 @@ void MainWindow::setupPrintPage()
     m_btnDeletePrinter = new QPushButton(tr("删除打印机"));
     m_btnPrinterProps = new QPushButton(tr("打印属性"));
     m_btnDriverTweak = new QPushButton(tr("驱动微调"));
+    m_btnSetDefault = new QPushButton(tr("设为默认"));
+    m_btnQueueState = new QPushButton(tr("暂停接单"));
     auto *btnTest = new QPushButton(tr("打印测试页"));
     btnDiscover->setObjectName("toolButton");
     m_btnDeletePrinter->setObjectName("toolButton");
     m_btnPrinterProps->setObjectName("toolButton");
     m_btnDriverTweak->setObjectName("toolButton");
+    m_btnSetDefault->setObjectName("toolButton");
+    m_btnQueueState->setObjectName("toolButton");
     btnTest->setObjectName("toolButton");
-    // 删除/打印属性/驱动微调仅在选中已配置队列时可点击
+    // 删除/打印属性/驱动微调/队列状态仅在选中已配置队列时可点击
     m_btnDeletePrinter->setEnabled(false);
     m_btnPrinterProps->setEnabled(false);
     m_btnDriverTweak->setEnabled(false);
+    m_btnSetDefault->setEnabled(false);
+    m_btnQueueState->setEnabled(false);
     m_btnDeletePrinter->setToolTip(tr("请先在下方列表中选择一台已配置的打印机"));
     m_btnPrinterProps->setToolTip(tr("请先在下方列表中选择一台已配置的打印机"));
     m_btnDriverTweak->setToolTip(tr("请先在下方列表中选择一台已配置的打印机"));
+    m_btnSetDefault->setToolTip(tr("把所选队列设为当前用户的默认打印机"));
+    m_btnQueueState->setToolTip(tr("暂停 / 恢复所选队列接收打印任务"));
     btnRow->addWidget(btnDiscover);
     btnRow->addWidget(m_btnAddPrinter);
     btnRow->addWidget(m_btnDeletePrinter);
     btnRow->addWidget(m_btnPrinterProps);
     btnRow->addWidget(m_btnDriverTweak);
+    btnRow->addWidget(m_btnSetDefault);
+    btnRow->addWidget(m_btnQueueState);
     btnRow->addWidget(btnTest);
     btnRow->addStretch();
     bodyLayout->addLayout(btnRow);
@@ -1035,6 +1076,8 @@ void MainWindow::setupPrintPage()
     connect(m_btnDeletePrinter, &QPushButton::clicked, this, &MainWindow::onDeletePrinter);
     connect(m_btnPrinterProps, &QPushButton::clicked, this, &MainWindow::onShowPrinterProperties);
     connect(m_btnDriverTweak, &QPushButton::clicked, this, &MainWindow::onDriverTweak);
+    connect(m_btnSetDefault, &QPushButton::clicked, this, &MainWindow::onSetDefaultPrinter);
+    connect(m_btnQueueState, &QPushButton::clicked, this, &MainWindow::onToggleQueueState);
     connect(btnTest, &QPushButton::clicked, this, &MainWindow::onTestPage);
     // 列表选中变化驱动删除/属性按钮启用
     if (m_printerView) {
@@ -1089,6 +1132,14 @@ void MainWindow::setupScanPage()
     m_scanModeCombo->setMinimumContentsLength(6);
     m_scanModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
 
+    // 扫描源选择（平板 / ADF）。选项来自发现阶段对所选设备的探测结果，
+    // 未发现设备前先置灰。
+    m_scanSourceCombo = new QComboBox;
+    m_scanSourceCombo->addItem(tr("设备默认"), QString());
+    m_scanSourceCombo->setEnabled(false);
+    m_scanSourceCombo->setMinimumContentsLength(8);
+    m_scanSourceCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+
     auto *btnScan = new DSuggestButton(tr("预览并扫描"));
 
     btnRow->addWidget(btnDiscover);
@@ -1099,11 +1150,22 @@ void MainWindow::setupScanPage()
     btnRow->addWidget(new QLabel(tr("色彩")));
     btnRow->addWidget(m_scanModeCombo);
     btnRow->addSpacing(8);
+    btnRow->addWidget(new QLabel(tr("扫描源")));
+    btnRow->addWidget(m_scanSourceCombo);
+    btnRow->addSpacing(8);
     btnRow->addWidget(btnScan);
     btnRow->addWidget(m_btnOpenScan);
     btnRow->addWidget(m_btnSaveScan);
     btnRow->addStretch();
     bodyLayout->addLayout(btnRow);
+
+    if (!Privileges::canScan()) {
+        auto *hint = new DLabel(tr("当前用户不在 scanner 组，USB 扫描可能被拒绝。可执行：%1")
+                                    .arg(Privileges::joinGroupHint(QStringLiteral("scanner"))));
+        hint->setObjectName("propOptionLabel");
+        hint->setWordWrap(true);
+        bodyLayout->addWidget(hint);
+    }
 
     m_scannerView = new DListView;
     m_scannerView->setItemDelegate(m_delegate);
@@ -1141,6 +1203,7 @@ void MainWindow::setupScanPage()
         static const int resTable[] = {75, 150, 300, 600};
         opts.resolution = resTable[m_scanResCombo->currentIndex()];
         opts.colorMode = m_scanModeCombo->currentData().toString();
+        opts.source = m_scanSourceCombo->currentData().toString();
 
         m_scanBusy = true;
         m_lastScanPath.clear();
@@ -1155,6 +1218,46 @@ void MainWindow::setupScanPage()
             this, &MainWindow::onScanDiscovery);
     connect(m_scan, &ScannerManager::scanFinished,
             this, &MainWindow::onScanFinished);
+    // 切换设备时刷新扫描源下拉框（不同设备的 Flatbed/ADF 支持情况不同）
+    if (m_scannerView && m_scannerView->selectionModel()) {
+        connect(m_scannerView->selectionModel(),
+                &QItemSelectionModel::currentRowChanged,
+                this, &MainWindow::updateScanSourceCombo);
+    }
+}
+
+void MainWindow::updateScanSourceCombo()
+{
+    if (!m_scanSourceCombo || !m_scan || !m_scannerView)
+        return;
+
+    const QModelIndex idx = m_scannerView->currentIndex();
+    const int devIdx = idx.isValid() ? idx.row() : 0;
+    const QStringList sources = m_scan->sources(devIdx);
+    const QString previous = m_scanSourceCombo->currentData().toString();
+
+    m_scanSourceCombo->blockSignals(true);
+    m_scanSourceCombo->clear();
+    if (sources.isEmpty()) {
+        m_scanSourceCombo->addItem(tr("设备默认"), QString());
+        m_scanSourceCombo->setEnabled(false);
+    } else {
+        for (const QString &s : sources) {
+            QString label = s;
+            if (s.compare(QStringLiteral("Flatbed"), Qt::CaseInsensitive) == 0)
+                label = tr("平板 (Flatbed)");
+            else if (s.contains(QStringLiteral("ADF"), Qt::CaseInsensitive)
+                     || s.contains(QStringLiteral("document feeder"), Qt::CaseInsensitive))
+                label = tr("自动进纸器 (ADF)");
+            m_scanSourceCombo->addItem(label, s);
+        }
+        m_scanSourceCombo->setEnabled(true);
+        int restore = m_scanSourceCombo->findData(previous);
+        if (restore < 0)
+            restore = m_scanSourceCombo->findData(QStringLiteral("Flatbed"));
+        m_scanSourceCombo->setCurrentIndex(restore < 0 ? 0 : restore);
+    }
+    m_scanSourceCombo->blockSignals(false);
 }
 
 void MainWindow::setupAdvancedPage()
@@ -1167,23 +1270,62 @@ void MainWindow::updateEnvStatus()
 {
     const QString base = "border-radius: 12px; padding: 10px; font-size: 11px; line-height: 1.4; ";
     const QString border = "border: 1px solid ";
+    // 深色主题下侧栏是 #202020，半透明底 + 深色字几乎读不出来，这里按主题取色。
+    const bool dark = isDarkTheme();
     switch (m_env->overall()) {
     case EnvChecker::Status::Ok:
         m_envStatus->setText(tr("<b>● 环境就绪</b><br/>") + m_env->summary());
         m_envStatus->setStyleSheet(base + border + "rgba(37,184,100,0.35); "
-            "background: rgba(37,184,100,0.08); color: #15803d;");
+            + QString("background: rgba(37,184,100,%1); color: %2;")
+                  .arg(dark ? "0.16" : "0.08", dark ? "#5fd08a" : "#15803d"));
         break;
     case EnvChecker::Status::Warn:
         m_envStatus->setText(tr("<b>● 部分就绪</b><br/>") + m_env->summary());
         m_envStatus->setStyleSheet(base + border + "rgba(245,158,11,0.40); "
-            "background: rgba(245,158,11,0.10); color: #b45309;");
+            + QString("background: rgba(245,158,11,%1); color: %2;")
+                  .arg(dark ? "0.18" : "0.10", dark ? "#f0b860" : "#b45309"));
         break;
     default:
         m_envStatus->setText(tr("<b>● 不可用</b><br/>") + m_env->summary());
         m_envStatus->setStyleSheet(base + border + "rgba(239,68,68,0.35); "
-            "background: rgba(239,68,68,0.08); color: #b91c1c;");
+            + QString("background: rgba(239,68,68,%1); color: %2;")
+                  .arg(dark ? "0.16" : "0.08", dark ? "#f08a80" : "#b91c1c"));
         break;
     }
+}
+
+void MainWindow::onShowReport()
+{
+    const QStringList lines = m_env->model()->stringList();
+    const QString text = lines.isEmpty()
+                             ? tr("尚未完成环境检测，请先点「只刷新本地检测」或「一键环境自检」。")
+                             : lines.join('\n');
+
+    auto *dlg = new DDialog(this);
+    dlg->setWindowTitle(tr("诊断报告"));
+    dlg->setMessage(tr("把下面的内容复制给技术支持，可快速定位问题。"));
+
+    auto *edit = new QPlainTextEdit(dlg);
+    edit->setReadOnly(true);
+    edit->setPlainText(text);
+    edit->setMinimumSize(600, 380);
+
+    auto *layout = new QVBoxLayout;
+    layout->setSpacing(12);
+    layout->addWidget(edit);
+
+    auto *btnCopy = new QPushButton(tr("复制全部"), dlg);
+    connect(btnCopy, &QPushButton::clicked, this, [dlg, edit]() {
+        QGuiApplication::clipboard()->setText(edit->toPlainText());
+        DMessageBox::information(dlg, tr("IPP-USB 免驱助手"), tr("诊断报告已复制到剪贴板。"));
+    });
+    layout->addWidget(btnCopy, 0, Qt::AlignRight);
+
+    auto *content = new QWidget(dlg);
+    content->setLayout(layout);
+    dlg->addContent(content);
+    dlg->addButton(tr("关闭"), false, DDialog::ButtonNormal);
+    dlg->exec();
 }
 
 void MainWindow::refreshEnv()
@@ -1332,8 +1474,13 @@ void MainWindow::onAddPrinterFinished(const PrinterAddResult &result)
 
     if (result.ok) {
         PrinterEntry matched;
+        matched.name = result.name;
+        matched.makeAndModel = result.makeModel;
+        // 用 sameUri 而不是字符串相等：队列里落地的 URI 可能是 addPrinter() 把
+        // ipps://host:443 改写后的 ipp://host:631，直接 == 会匹配不到，
+        // 成功提示里的"驱动"一行就会是空的。
         for (const auto &p : m_print->printers()) {
-            if (p.uri == result.uri) {
+            if (PrinterEntry::sameUri(p.uri, result.uri) || p.name == result.name) {
                 matched = p;
                 break;
             }
@@ -1357,15 +1504,11 @@ void MainWindow::onAddPrinterFinished(const PrinterAddResult &result)
 
 void MainWindow::showAddSuccessToast(const QString &queue, const PrinterEntry &e)
 {
-    // 紧凑型顶部提示条：单行布局（小图标 + 文案 + 操作按钮），不遮挡内容区
+    // 紧凑型顶部提示条：单行布局（小图标 + 文案 + 操作按钮），不遮挡内容区。
+    // 颜色全部交给 ThemeHelper（按 objectName 下发），此前内联写死白底深字，
+    // 深色主题下会变成一块刺眼的白板。
     auto *toast = new QFrame(this);
     toast->setObjectName("addSuccessToast");
-    toast->setStyleSheet(
-        "QFrame#addSuccessToast {"
-        "  background-color: #ffffff;"
-        "  border: 1px solid rgba(0, 0, 0, 0.08);"
-        "  border-radius: 10px;"
-        "}");
 
     auto *lay = new QHBoxLayout(toast);
     lay->setContentsMargins(16, 10, 16, 10);
@@ -1376,20 +1519,15 @@ void MainWindow::showAddSuccessToast(const QString &queue, const PrinterEntry &e
     check->setObjectName("addSuccessCheck");
     check->setFixedSize(28, 28);
     check->setAlignment(Qt::AlignCenter);
-    check->setStyleSheet(
-        "background: #16a34a;"
-        "color: #ffffff; border-radius: 14px;"
-        "font-size: 16px; font-weight: 900;");
 
     // 文案区（标题 + 驱动一行小字）
     auto *textCol = new QVBoxLayout;
     textCol->setSpacing(2);
     auto *title = new DLabel(QString(tr("安装成功：%1")).arg(queue));
     title->setObjectName("addSuccessTitle");
-    title->setStyleSheet("color: #1f2937; font-size: 14px; font-weight: 600;");
-    auto *subtitle = new DLabel(QString(tr("驱动：%1")).arg(e.makeAndModel));
+    auto *subtitle = new DLabel(QString(tr("驱动：%1"))
+                                    .arg(e.makeAndModel.isEmpty() ? tr("未知") : e.makeAndModel));
     subtitle->setObjectName("addSuccessSubtitle");
-    subtitle->setStyleSheet("color: #6b7280; font-size: 12px;");
     textCol->addWidget(title);
     textCol->addWidget(subtitle);
 
@@ -1448,6 +1586,83 @@ void MainWindow::onPrinterSelectionChanged()
     if (m_btnDeletePrinter) m_btnDeletePrinter->setEnabled(enabled);
     if (m_btnPrinterProps)  m_btnPrinterProps->setEnabled(enabled);
     if (m_btnDriverTweak)   m_btnDriverTweak->setEnabled(enabled);
+
+    // 默认/接单状态按钮的文案与可用性取决于所选队列的实时状态
+    const PrinterEntry *entry = nullptr;
+    const QString name = selectedPrinterName();
+    for (const auto &p : m_print->printers()) {
+        if (p.isQueue && p.name == name) {
+            entry = &p;
+            break;
+        }
+    }
+
+    if (m_btnSetDefault) {
+        m_btnSetDefault->setEnabled(entry && !entry->isDefault);
+        m_btnSetDefault->setToolTip(entry && entry->isDefault
+                                    ? tr("该队列已是默认打印机")
+                                    : tr("把所选队列设为当前用户的默认打印机"));
+    }
+    if (m_btnQueueState) {
+        m_btnQueueState->setEnabled(entry != nullptr);
+        if (!entry)
+            m_btnQueueState->setText(tr("暂停接单"));
+        else if (!entry->enabled)
+            m_btnQueueState->setText(tr("启用队列"));
+        else if (!entry->accepting)
+            m_btnQueueState->setText(tr("恢复接单"));
+        else
+            m_btnQueueState->setText(tr("暂停接单"));
+    }
+}
+
+void MainWindow::onSetDefaultPrinter()
+{
+    const QString name = selectedPrinterName();
+    if (name.isEmpty())
+        return;
+
+    QString err;
+    if (!m_print->setDefault(name, err)) {
+        DMessageBox::critical(this, tr("设置默认失败"),
+            QString(tr("无法把「%1」设为默认打印机：\n%2")).arg(name, err));
+        return;
+    }
+    // 只重读队列即可（秒级），默认标记随之刷新
+    m_print->refreshQueuesOnly();
+}
+
+void MainWindow::onToggleQueueState()
+{
+    const QString name = selectedPrinterName();
+    if (name.isEmpty())
+        return;
+
+    const PrinterEntry *entry = nullptr;
+    for (const auto &p : m_print->printers()) {
+        if (p.isQueue && p.name == name) {
+            entry = &p;
+            break;
+        }
+    }
+    if (!entry)
+        return;
+
+    QString err;
+    bool ok = false;
+    if (!entry->enabled) {
+        // 被 cupsdisable 停用的队列先恢复出纸，再顺手恢复接单
+        ok = m_print->setEnabled(name, true, err) && m_print->setAccepting(name, true, err);
+    } else {
+        ok = m_print->setAccepting(name, !entry->accepting, err);
+    }
+
+    if (!ok) {
+        DMessageBox::critical(this, tr("队列状态"),
+            QString(tr("修改队列「%1」状态失败：\n%2")).arg(name, err));
+        return;
+    }
+    m_print->refreshQueuesOnly();
 }
 
 void MainWindow::onDeletePrinter()
@@ -1529,15 +1744,12 @@ void MainWindow::onScanDiscovery(bool found)
         m_scanModel->appendRow(makeItem(
             tr("未发现扫描仪：请确认设备支持 eSCL、ipp-usb 与 avahi-daemon 已运行"),
             QString(), QColor(240, 65, 66), "S"));
+        updateScanSourceCombo();
         return;
     }
     for (int i = 0; i < devs.size(); ++i) {
-        // 双保险：部分 SANE 后端返回的设备 URI 含 IPv6 字面量 [::1]，
-        // scanimage 无法打开。即使 ScannerManager 已做替换，这里再处理一次，
-        // 确保 UI 显示与 scanimage 实际可用形式一致（localhost）。
-        QString display = devs.at(i);
-        if (display.contains(QLatin1String("[::1]")))
-            display.replace(QLatin1String("[::1]"), QLatin1String("localhost"));
+        // deviceLabel() 已在发现阶段做过 [::1] → localhost 规范化，并附带 [Flatbed]/[ADF] 标注。
+        const QString display = m_scan->deviceLabel(i);
 
         // 按后端如实标注：免驱 eSCL 与厂商原生 SANE 驱动是两类东西，
         // 混为一谈会让用户（和支持人员）误判设备的免驱能力。
@@ -1557,6 +1769,7 @@ void MainWindow::onScanDiscovery(bool found)
     // 默认选中第一台设备，方便直接扫描
     if (m_scannerView && m_scanModel->rowCount() > 0)
         m_scannerView->setCurrentIndex(m_scanModel->index(0, 0));
+    updateScanSourceCombo();
 }
 
 void MainWindow::onScanFinished(bool ok, const QString &outPath, const QString &errMsg)
